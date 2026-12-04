@@ -6,7 +6,7 @@ public static class Program
 {
 	static void Main(string[] args)
 	{
-		ScenarioOptions.Parse(args);
+		ScenarioOptions.Parse(Foundation.NSProcessInfo.ProcessInfo.Arguments);
 		UIApplication.Main(args, null, typeof(AppDelegate));
 	}
 }

@@ -1,75 +1,213 @@
 name: Repro
 
 on:
-  push:
-    branches: [main]
-  workflow_dispatch:
+    push:
+        branches: [main]
+    workflow_dispatch:
 
 permissions:
-  contents: read
+    contents: read
+
+concurrency:
+    group: repro-${{ github.ref }}
+    cancel-in-progress: true
 
 env:
-  DOTNET_NOLOGO: true
-  DOTNET_CLI_TELEMETRY_OPTOUT: true
+    DOTNET_NOLOGO: 'true'
+    DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+    APP_ID: com.example.mauimodalpushrepro
+    LEGS: navpage-bug shell-bug shell-pushed-bug navpage-control shell-control shell-pushed-control
 
+# Each job is green only when ci/assert.py passes: every bug leg shows the bug, every control leg is clean, and every leg
+# ran its own scenario on the expected root and Microsoft.Maui.Controls version.
 jobs:
-  repro:
-    name: iOS simulator
-    runs-on: xcode-27
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    ios:
+        name: iOS simulator
+        runs-on: xcode-27
+        timeout-minutes: 60
+        steps:
+            -   name: Checkout code
+                uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Setup Xcode
-        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
-        with:
-          xcode-version: '27.2'
+            -   name: Setup Xcode
+                uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
+                with:
+                    xcode-version: '27.2'
 
-      - name: Setup .NET SDK
-        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          global-json-file: global.json
+            -   name: Setup .NET SDK
+                uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+                with:
+                    global-json-file: global.json
 
-      - name: Install the iOS workload
-        run: |
-          dotnet workload install ios --version 11.0.100.1
-          dotnet --info
+            -   name: Install the MAUI iOS workload
+                run: |
+                    dotnet workload install maui-ios --version 11.0.100.1
+                    dotnet --info
+                    dotnet workload list
 
-      - name: Restore and Build the app
-        run: dotnet build -c Debug -bl:msbuild.binlog
+            -   name: Build the app for the iOS simulator
+                run: dotnet build -c Release -p:TargetFrameworks=net11.0-ios -p:RuntimeIdentifier=iossimulator-arm64 -bl:msbuild.binlog
 
-      - name: Setup and boot a simulator
-        run: |
-          runtime=$(xcrun simctl list -j runtimes | jq -r '[.runtimes[] | select(.platform == "iOS" and .isAvailable and (.identifier | test("^com\\.apple\\.CoreSimulator\\.SimRuntime\\.iOS-[0-9]+-[0-9]+$")))] | sort_by(.version | split(".") | map(tonumber)) | last | .identifier')
-          device_type=$(xcrun simctl list -j runtimes | jq -r --arg id "$runtime" '[.runtimes[] | select(.identifier == $id)][0].supportedDeviceTypes | map(select(.productFamily == "iPhone")) | first | .identifier')
-          echo "Runtime: $runtime, device type: $device_type" | tee -a "$GITHUB_STEP_SUMMARY"
-          udid=$(xcrun simctl create ModalPushRepro "$device_type" "$runtime")
-          echo "UDID=$udid" >> "$GITHUB_ENV"
-          xcrun simctl boot "$udid"
-          xcrun simctl bootstatus "$udid" -b
-          xcrun simctl install "$udid" bin/Debug/net11.0-ios/iossimulator-arm64/MauiModalPushRepro.app
+            -   name: Setup the iOS simulator and install the app
+                run: |
+                    xcrun simctl list runtimes
+                    runtime=$(xcrun simctl list -j runtimes | jq -r '[.runtimes[] | select(.platform == "iOS" and .isAvailable and (.identifier | test("^com\\.apple\\.CoreSimulator\\.SimRuntime\\.iOS-[0-9]+-[0-9]+$")))] | sort_by(.version | split(".") | map(tonumber)) | last | .identifier')
+                    device_type=$(xcrun simctl list -j runtimes | jq -r --arg id "$runtime" '[.runtimes[] | select(.identifier == $id)][0].supportedDeviceTypes | map(select(.productFamily == "iPhone")) | first | .identifier')
+                    echo "Runtime: $runtime, device type: $device_type" | tee -a "$GITHUB_STEP_SUMMARY"
+                    udid=$(xcrun simctl create ModalPushRepro "$device_type" "$runtime")
+                    echo "UDID=$udid" >> "$GITHUB_ENV"
+                    xcrun simctl boot "$udid"
+                    xcrun simctl bootstatus "$udid" -b
+                    app=$(find bin/Release -name 'MauiModalPushRepro.app' -type d | head -1)
+                    test -n "$app" || { echo '::error::The built .app is missing.'; exit 1; }
+                    xcrun simctl install "$udid" "$app"
 
-      # macOS has no timeout command; perl's alarm survives exec.
-      - name: Run the four legs
-        run: |
-          mkdir -p results
-          for leg in navpage-bug shell-bug navpage-control shell-control; do
-            perl -e 'alarm shift; exec @ARGV' 120 \
-              xcrun simctl launch --console-pty --terminate-running-process "$UDID" com.example.mauimodalpushrepro "$leg" 2>&1 | tee "results/$leg.txt" || true
-          done
+            # macOS has no timeout command; perl's alarm survives exec. SIMCTL_CHILD_ variables reach the app without the prefix.
+            -   name: Run the six legs
+                run: |
+                    mkdir -p results
+                    for leg in $LEGS; do
+                        perl -e 'alarm shift; exec @ARGV' 120 \
+                            env SIMCTL_CHILD_C05_SCENARIO="$leg" xcrun simctl launch --console-pty --terminate-running-process "$UDID" "$APP_ID" "$leg" 2>&1 | tr -d '\r' | tee "results/$leg.txt" || true
+                    done
 
-      - name: Assert every bug leg shows the bug and every control leg is clean
-        shell: bash
-        run: python3 -I ci/assert.py results | tee results/summary.md "$GITHUB_STEP_SUMMARY"
+            -   name: Assert every bug leg shows the bug and every control leg is clean
+                shell: bash
+                run: python3 -I ci/assert.py results iOS | tee results/summary.md "$GITHUB_STEP_SUMMARY"
 
-      - name: Delete the simulator
-        if: always()
-        run: xcrun simctl delete "$UDID" || true
+            -   name: Delete the simulator
+                if: always()
+                run: xcrun simctl delete "$UDID" || true
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: always()
-        with:
-          name: repro-results
-          path: |
-            results
-            msbuild.binlog
+            -   name: Upload results
+                if: always()
+                uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+                with:
+                    name: results-ios
+                    path: |
+                        results/
+                        msbuild.binlog
+
+    maccatalyst:
+        name: Mac Catalyst
+        runs-on: xcode-27
+        timeout-minutes: 60
+        steps:
+            -   name: Checkout code
+                uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+            -   name: Setup Xcode
+                uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
+                with:
+                    xcode-version: '27.2'
+
+            -   name: Setup .NET SDK
+                uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+                with:
+                    global-json-file: global.json
+
+            -   name: Install the MAUI Mac Catalyst workload
+                run: |
+                    dotnet workload install maui-maccatalyst --version 11.0.100.1
+                    dotnet --info
+                    dotnet workload list
+
+            -   name: Build the app for Mac Catalyst
+                run: dotnet build -c Release -p:TargetFrameworks=net11.0-maccatalyst -p:RuntimeIdentifier=maccatalyst-arm64 -bl:msbuild.binlog
+
+            -   name: Setup the app path
+                run: |
+                    app=$(find bin/Release -name 'MauiModalPushRepro.app' -type d | head -1)
+                    test -n "$app" || { echo '::error::The built .app is missing.'; exit 1; }
+                    echo "APP_EXECUTABLE=$PWD/$app/Contents/MacOS/MauiModalPushRepro" >> "$GITHUB_ENV"
+
+            -   name: Run the six legs
+                run: |
+                    mkdir -p results
+                    for leg in $LEGS; do
+                        perl -e 'alarm shift; exec @ARGV' 120 \
+                            env CFLOG_FORCE_STDERR=1 C05_SCENARIO="$leg" "$APP_EXECUTABLE" "$leg" 2>&1 | tr -d '\r' | tee "results/$leg.txt" || true
+                    done
+
+            -   name: Assert every bug leg shows the bug and every control leg is clean
+                shell: bash
+                run: python3 -I ci/assert.py results MacCatalyst | tee results/summary.md "$GITHUB_STEP_SUMMARY"
+
+            -   name: Upload results
+                if: always()
+                uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+                with:
+                    name: results-maccatalyst
+                    path: |
+                        results/
+                        msbuild.binlog
+
+    android:
+        name: Android emulator (API 36)
+        runs-on: ubuntu-24.04
+        timeout-minutes: 75
+        steps:
+            -   name: Checkout code
+                uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+            -   name: Setup .NET SDK
+                uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+                with:
+                    global-json-file: global.json
+
+            -   name: Setup Java
+                uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+                with:
+                    distribution: 'microsoft'
+                    java-version: '21'
+
+            -   name: Install the MAUI Android workload
+                run: |
+                    dotnet workload install maui-android --version 11.0.100.1
+                    dotnet --info
+                    dotnet workload list
+
+            -   name: Build the app for Android
+                run: dotnet build -c Release -p:TargetFrameworks=net11.0-android -p:RuntimeIdentifier=android-x64 -bl:msbuild.binlog
+
+            -   name: Setup KVM
+                run: |
+                    echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+                    sudo udevadm control --reload-rules
+                    # --settle returns once udevd has applied the rule; without it, trigger only queues the event and the check below can run first.
+                    sudo udevadm trigger --name-match=kvm --settle
+                    # Without a usable /dev/kvm the emulator action only warns and runs the x86_64 emulator with -accel off, far too slowly.
+                    if ! { test -r /dev/kvm && test -w /dev/kvm; }; then
+                        echo '::error::/dev/kvm is not usable, so the Android emulator cannot use hardware acceleration.'
+                        exit 1
+                    fi
+
+            -   name: Run the six legs on the emulator
+                timeout-minutes: 30
+                uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+                with:
+                    api-level: 36
+                    target: google_apis
+                    arch: x86_64
+                    profile: pixel_7_pro
+                    cores: 4
+                    ram-size: 4096M
+                    disk-size: 6000M
+                    force-avd-creation: false
+                    emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+                    disable-animations: false
+                    # One line, because the action runs each script line in its own shell
+                    script: bash ci/run-android.sh
+
+            -   name: Assert every bug leg shows the bug and every control leg is clean
+                shell: bash
+                run: python3 -I ci/assert.py results/android Android | tee results/android/summary.md "$GITHUB_STEP_SUMMARY"
+
+            -   name: Upload results
+                if: always()
+                uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+                with:
+                    name: results-android
+                    path: |
+                        results/
+                        msbuild.binlog

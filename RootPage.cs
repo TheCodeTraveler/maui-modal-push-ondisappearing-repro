@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text.Json;
 using Microsoft.Maui.Controls;
 
@@ -44,31 +45,54 @@ public sealed class RootPage : ContentPage
 		window.ModalPushed += (_, args) => events.Add($"Window.ModalPushed {((ModalPage)args.Modal).ModalName}");
 		window.ModalPopped += (_, args) => OnWindowModalPopped(args.Modal);
 
-		if (ScenarioOptions.Trigger is PushTrigger.FromOnDisappearingOfPoppingModal)
+		if (ScenarioOptions.Trigger is PushTrigger.FromDisappearingOfPoppingModal)
 		{
 			modalA.Disappearing += (_, _) => pushOfModalBTask ??= Navigation.PushModalAsync(modalB);
 		}
 
 		await Task.Delay(TimeSpan.FromSeconds(1));
-		await Navigation.PushModalAsync(modalA);
-		await Task.Delay(TimeSpan.FromSeconds(1));
-		await modalA.Navigation.PopModalAsync();
-		await Task.Delay(TimeSpan.FromSeconds(3));
+		if (ScenarioOptions.IsModalPushedOnRoutedPage)
+		{
+			await RunOnRoutedPageAsync();
+		}
+		else
+		{
+			await Navigation.PushModalAsync(modalA);
+			await Task.Delay(TimeSpan.FromSeconds(1));
+			await modalA.Navigation.PopModalAsync();
+			PushModalBIfPopFinished();
+		}
 
+		await Task.Delay(TimeSpan.FromSeconds(3));
 		WriteResult(didScenarioRun: true);
 	}
 
-	// A hop off the pop's call stack lets MAUI finish dismissing ModalA before ModalB is presented.
-	async void OnWindowModalPopped(Page poppedModal)
+	// A modal pushed over a routed page and popped with ".." reaches ShellSection.PrepareCurrentStackForBeingReplaced; a root-only Shell does not.
+	async Task RunOnRoutedPageAsync()
+	{
+		Routing.RegisterRoute("detail", typeof(ContentPage));
+		Routing.RegisterRoute("modala", new FixedPageRouteFactory(modalA));
+		Shell.SetPresentationMode(modalA, PresentationMode.Modal);
+
+		await Shell.Current.GoToAsync("detail");
+		await Task.Delay(TimeSpan.FromSeconds(1));
+		await Shell.Current.GoToAsync("modala");
+		await Task.Delay(TimeSpan.FromSeconds(1));
+		await Shell.Current.GoToAsync("..");
+		PushModalBIfPopFinished();
+	}
+
+	void PushModalBIfPopFinished()
+	{
+		if (ScenarioOptions.Trigger is PushTrigger.AfterPopFinished)
+		{
+			pushOfModalBTask = Navigation.PushModalAsync(modalB);
+		}
+	}
+
+	void OnWindowModalPopped(Page poppedModal)
 	{
 		events.Add($"Window.ModalPopped {((ModalPage)poppedModal).ModalName}");
-		if (poppedModal != modalA || ScenarioOptions.Trigger is not PushTrigger.AfterPopFinished)
-		{
-			return;
-		}
-
-		await Task.Delay(TimeSpan.FromMilliseconds(300));
-		pushOfModalBTask = Navigation.PushModalAsync(modalB);
 	}
 
 	void WriteResult(bool didScenarioRun)
@@ -77,7 +101,9 @@ public sealed class RootPage : ContentPage
 		{
 			["scenario"] = ScenarioOptions.Name,
 			["didScenarioRun"] = didScenarioRun,
-			["modalStack"] = Navigation.ModalStack.Select(static page => ((ModalPage)page).ModalName).ToArray(),
+			["root"] = AttachedWindow?.Page?.GetType().Name,
+			["mauiVersion"] = typeof(Application).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion,
+			["modalStack"] = (AttachedWindow?.Page ?? this).Navigation.ModalStack.Select(static page => ((ModalPage)page).ModalName).ToArray(),
 			["pushOfModalBStatus"] = pushOfModalBTask?.Status.ToString() ?? "NotStarted",
 			["modalBAppearingCount"] = modalB.AppearingCount,
 			["modalBDisappearingCount"] = modalB.DisappearingCount,
@@ -89,6 +115,13 @@ public sealed class RootPage : ContentPage
 		Console.Out.Flush();
 		Environment.Exit(0);
 	}
+}
+
+sealed class FixedPageRouteFactory(Page page) : RouteFactory
+{
+	public override Element GetOrCreate() => page;
+
+	public override Element GetOrCreate(IServiceProvider services) => page;
 }
 
 public sealed class ModalPage : ContentPage

@@ -44,8 +44,8 @@ CI has not run yet, so every result above is the expectation from reading the 11
 
 ## Versions
 
-- `Microsoft.Maui.Controls` 11.0.10, .NET SDK 11.0.100, iOS workload set 11.0.100.1, Xcode 27.2, Debug build.
-- The three cited files are byte-identical in MAUI main (90d22f82). The logic is managed, but this repo only measures iOS, Mac Catalyst and Android API 36 on 11.0.10. Earlier agent runs on MAUI 10.0.110 reported it on iOS 27, Android 36 and Android 28; those logs are lost, so treat them as unverified.
+- `Microsoft.Maui.Controls` 11.0.10, .NET SDK 11.0.100, workload set 11.0.100.1 (maui-ios, maui-maccatalyst, maui-android), Xcode 27.2, Release build.
+- The cited logic is unchanged in MAUI main (53475d67). The logic is managed, but this repo only measures iOS, Mac Catalyst and Android API 36 on 11.0.10.
 
 ## Root cause
 

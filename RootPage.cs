@@ -19,6 +19,12 @@ public sealed class RootPage : ContentPage
 
 	public Window? AttachedWindow { get; set; }
 
+	void AddEvent(string text)
+	{
+		events.Add(text);
+		ScenarioLog.Event(text);
+	}
+
 	protected override async void OnAppearing()
 	{
 		base.OnAppearing();
@@ -34,7 +40,7 @@ public sealed class RootPage : ContentPage
 		}
 		catch (Exception exception)
 		{
-			events.Add($"scenario threw {exception.GetType().Name}: {exception.Message}");
+			AddEvent($"scenario threw {exception.GetType().Name}: {exception.Message}");
 			WriteResult(didScenarioRun: false);
 		}
 	}
@@ -42,12 +48,17 @@ public sealed class RootPage : ContentPage
 	async Task RunScenarioAsync()
 	{
 		var window = AttachedWindow ?? throw new InvalidOperationException("The window was not created.");
-		window.ModalPushed += (_, args) => events.Add($"Window.ModalPushed {((ModalPage)args.Modal).ModalName}");
+		ScenarioLog.DescribeState = DescribeModalState;
+		window.ModalPushed += (_, args) => AddEvent($"Window.ModalPushed {((ModalPage)args.Modal).ModalName}");
 		window.ModalPopped += (_, args) => OnWindowModalPopped(args.Modal);
 
 		if (ScenarioOptions.Trigger is PushTrigger.FromDisappearingOfPoppingModal)
 		{
-			modalA.Disappearing += (_, _) => pushOfModalBTask ??= Navigation.PushModalAsync(modalB);
+			modalA.Disappearing += (_, _) =>
+			{
+				ScenarioLog.Event("push of ModalB issued from ModalA.Disappearing");
+				pushOfModalBTask ??= Navigation.PushModalAsync(modalB);
+			};
 		}
 
 		await Task.Delay(TimeSpan.FromSeconds(1));
@@ -86,14 +97,23 @@ public sealed class RootPage : ContentPage
 	{
 		if (ScenarioOptions.Trigger is PushTrigger.AfterPopFinished)
 		{
+			ScenarioLog.Event("push of ModalB issued after the pop finished");
 			pushOfModalBTask = Navigation.PushModalAsync(modalB);
 		}
 	}
 
 	void OnWindowModalPopped(Page poppedModal)
 	{
-		events.Add($"Window.ModalPopped {((ModalPage)poppedModal).ModalName}");
+		AddEvent($"Window.ModalPopped {((ModalPage)poppedModal).ModalName}");
 	}
+
+	IReadOnlyDictionary<string, object?> DescribeModalState() => new Dictionary<string, object?>
+	{
+		["modalStack"] = (AttachedWindow?.Page ?? this).Navigation.ModalStack.Select(static page => ((ModalPage)page).ModalName).ToArray(),
+		["modalAHandlerIsNull"] = modalA.Handler is null,
+		["modalBHandlerIsNull"] = modalB.Handler is null,
+		["pushOfModalBStatus"] = pushOfModalBTask?.Status.ToString() ?? "NotStarted",
+	};
 
 	void WriteResult(bool didScenarioRun)
 	{
@@ -130,6 +150,10 @@ public sealed class ModalPage : ContentPage
 	{
 		ModalName = modalName;
 		Content = new Label { Text = modalName, AutomationId = modalName };
+		Loaded += (_, _) => ScenarioLog.Event($"{modalName} Loaded");
+		Unloaded += (_, _) => ScenarioLog.Event($"{modalName} Unloaded");
+		HandlerChanging += (_, args) => ScenarioLog.Event($"{modalName} HandlerChanging new={(args.NewHandler is null ? "null" : "set")}");
+		HandlerChanged += (_, _) => ScenarioLog.Event($"{modalName} HandlerChanged now={(Handler is null ? "null" : "set")}");
 	}
 
 	public string ModalName { get; }
@@ -142,11 +166,13 @@ public sealed class ModalPage : ContentPage
 	{
 		base.OnAppearing();
 		AppearingCount++;
+		ScenarioLog.Event($"{ModalName} Appearing");
 	}
 
 	protected override void OnDisappearing()
 	{
 		base.OnDisappearing();
 		DisappearingCount++;
+		ScenarioLog.Event($"{ModalName} Disappearing");
 	}
 }

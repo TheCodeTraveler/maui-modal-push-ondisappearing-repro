@@ -7,6 +7,7 @@ public static class Program
 	static void Main(string[] args)
 	{
 		ScenarioOptions.Parse(args);
+		ObjCRuntime.Runtime.MarshalManagedException += static (_, args) => ScenarioLog.Crash(args.Exception);
 		UIApplication.Main(args, null, typeof(AppDelegate));
 	}
 }

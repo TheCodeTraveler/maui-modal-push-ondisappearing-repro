@@ -23,6 +23,6 @@ for leg in navpage-bug shell-bug shell-pushed-bug navpage-control shell-control 
         waited=$((waited + 3))
     done
     adb logcat -d > "$out/$leg-logcat.txt"
-    adb logcat -d -s DOTNET:I | grep 'C05 RESULT' | sed -E 's/^.*(C05 RESULT)/\1/' > "$out/$leg.txt"
+    adb logcat -d -s DOTNET:I | grep -E 'C05 (EVENT|CRASH|RESULT)' | sed -E 's/^.*(C05 (EVENT|CRASH|RESULT))/\1/' > "$out/$leg.txt"
 done
 cat "$out"/*.txt | grep 'C05 RESULT' || true

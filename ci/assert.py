@@ -2,7 +2,8 @@
 
 Usage: assert.py <results-dir> <platform>
 
-Exit code 0 only when every bug leg shows the bug and every control leg is clean. A leg whose app did not run,
+Exit code 0 only when every bug leg shows its observed signature and every control leg is clean. On iOS and MacCatalyst
+the navpage-bug and shell-bug legs crash the app, so they pass only on that exact crash plus the live trigger events. A leg whose app did not run,
 whose C05 RESULT line is missing or unreadable, or that ran another leg, root or Microsoft.Maui.Controls version fails.
 """
 import json
@@ -11,6 +12,10 @@ import sys
 
 EXPECTED_MAUI_VERSION = "11.0.10"
 RESULT_MARKER = "C05 RESULT "
+CRASH_MARKER = "C05 CRASH "
+EVENT_PREFIX = "C05 EVENT "
+APPLE_PLATFORMS = ("iOS", "MacCatalyst")
+APPLE_CRASH_LEGS = ("navpage-bug", "shell-bug")
 
 results_dir = pathlib.Path(sys.argv[1])
 platform = sys.argv[2] if len(sys.argv) > 2 else "unknown"
@@ -21,7 +26,7 @@ LEGS = [
     ("shell-bug", "bug", "Shell", "Shell (root page only): same trigger, ModalA popped with PopModalAsync",
      "ModalStack is empty although the push completed and ModalB appeared"),
     ("shell-pushed-bug", "bug", "Shell", "Shell (routed page): ModalA presented by route and popped with GoToAsync(\"..\"), same trigger",
-     "ModalStack is empty although the push completed and ModalB appeared"),
+     "ModalB is popped with Disappearing and ModalPopped, ModalStack is empty"),
     ("navpage-control", "control", "NavigationPage", "NavigationPage: ModalB pushed right after PopModalAsync returned",
      "ModalStack is [ModalB]"),
     ("shell-control", "control", "Shell", "Shell (root page only): same, pushed right after the pop returned",
@@ -69,6 +74,41 @@ def navigation_page_signature_shown(result):
             and "Window.ModalPopped ModalB" not in result["events"])
 
 
+def shell_pushed_signature_shown(result):
+    return (result["modalStack"] == []
+            and result["pushOfModalBStatus"] == "RanToCompletion"
+            and result["modalBDisappearingCount"] == 1
+            and "Window.ModalPushed ModalB" in result["events"]
+            and "Window.ModalPopped ModalB" in result["events"])
+
+
+def console_text(leg):
+    console = results_dir / f"{leg}.txt"
+    return console.read_text(errors="replace") if console.exists() else ""
+
+
+def apple_crash_problem(leg):
+    """Returns None when the console shows the expected crash and the trigger, else why it does not."""
+    text = console_text(leg)
+    if RESULT_MARKER in text:
+        return "a RESULT line was printed, so the app did not crash"
+    if "Page cannot be null here" not in text or "ControlsModalWrapper.ViewWillAppear" not in text:
+        return "the 'Page cannot be null here' crash in ControlsModalWrapper.ViewWillAppear is missing"
+    event_lines = [line.split(EVENT_PREFIX, 1)[1] for line in text.splitlines() if EVENT_PREFIX in line]
+    if not event_lines or any(not line.startswith(leg + " ") for line in event_lines):
+        return "EVENT lines are missing or name another leg"
+    if not any("push of ModalB issued from ModalA.Disappearing" in line for line in event_lines):
+        return "the push from ModalA.Disappearing never fired"
+    if not any("Window.ModalPushed ModalB" in line for line in event_lines):
+        return "Window.ModalPushed ModalB never fired"
+    for line in text.splitlines():
+        if CRASH_MARKER in line:
+            report = line.split(CRASH_MARKER, 1)[1]
+            if not report.startswith(leg + " ") or "Page cannot be null here" not in report:
+                return "a different crash was reported: " + report[:200]
+    return None
+
+
 def control_clean(result):
     return (result["modalStack"] == ["ModalB"]
             and result["pushOfModalBStatus"] == "RanToCompletion"
@@ -82,7 +122,13 @@ all_ok = True
 for leg, kind, root, description, expectation in LEGS:
     result = load_result(leg)
     problem = None
-    if result is None or not result.get("didScenarioRun"):
+    if platform in APPLE_PLATFORMS and leg in APPLE_CRASH_LEGS:
+        problem = apple_crash_problem(leg)
+        ok = problem is None
+        observed = ("the app crashes: 'Page cannot be null here' in ControlsModalWrapper.ViewWillAppear after the push was issued"
+                    if ok else f"NOT the expected crash: {problem}")
+        expectation = "app crashes (Apple), see README"
+    elif result is None or not result.get("didScenarioRun"):
         observed, ok = "no result: the app did not run, crashed or printed unreadable JSON", False
     else:
         problem = identity_problem(leg, root, result)
@@ -94,7 +140,9 @@ for leg, kind, root, description, expectation in LEGS:
             observed += f"; WRONG LEG: {problem}"
             ok = False
         elif kind == "bug":
-            ok = navigation_page_signature_shown(result) if leg == "navpage-bug" else bug_shown(result)
+            ok = {"navpage-bug": navigation_page_signature_shown,
+                  "shell-bug": bug_shown,
+                  "shell-pushed-bug": shell_pushed_signature_shown}[leg](result)
         else:
             ok = control_clean(result)
     all_ok &= ok
